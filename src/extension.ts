@@ -58,6 +58,7 @@ interface CompletionMeta {
 const COMPLETION_META_KEY = "__yue_luals_completion_meta__";
 const completionResolveCache = new Map<string, CompletionMeta>();
 const COMPLETION_CACHE_LIMIT = 2000;
+let completionSourceSequence = 0;
 
 interface YueReply {
 	success: boolean;
@@ -248,6 +249,25 @@ function clampRange(document: vscode.TextDocument, range: vscode.Range): vscode.
 	const start = clampPosition(document, range.start);
 	const end = clampPosition(document, range.end);
 	return start.isAfter(end) ? new vscode.Range(end, start) : new vscode.Range(start, end);
+}
+
+function clampCompletionRangeToCursor(
+	document: vscode.TextDocument,
+	range: vscode.Range,
+	position: vscode.Position,
+): vscode.Range | undefined {
+	const clamped = clampRange(document, range);
+	if (clamped.start.line !== position.line || clamped.end.line !== position.line) {
+		return undefined;
+	}
+
+	const lineLength = document.lineAt(position.line).text.length;
+	const startCharacter = Math.max(0, Math.min(clamped.start.character, position.character, lineLength));
+	const endCharacter = Math.max(startCharacter, Math.min(clamped.end.character, position.character, lineLength));
+	return new vscode.Range(
+		new vscode.Position(position.line, startCharacter),
+		new vscode.Position(position.line, endCharacter),
+	);
 }
 
 function mapLuaEditToYueRange(edit: LspTextEdit, lineMap: LuaLineMap, document: vscode.TextDocument): vscode.Range | undefined {
@@ -955,14 +975,21 @@ function toCompletionItems(items: LspCompletionItem[], lineMap: LuaLineMap, docu
 				const inserting = mapLuaEditToYueRange({ range: item.textEdit.insert, newText: item.textEdit.newText }, lineMap, document);
 				const replacing = mapLuaEditToYueRange({ range: item.textEdit.replace, newText: item.textEdit.newText }, lineMap, document);
 				if (inserting && replacing) {
-					completion.range = { inserting, replacing };
-					completion.insertText = toVscodeInsertText(item.textEdit.newText, item.insertTextFormat);
+					const safeInserting = clampCompletionRangeToCursor(document, inserting, position);
+					const safeReplacing = clampCompletionRangeToCursor(document, replacing, position);
+					if (safeInserting && safeReplacing) {
+						completion.range = { inserting: safeInserting, replacing: safeReplacing };
+						completion.insertText = toVscodeInsertText(item.textEdit.newText, item.insertTextFormat);
+					}
 				}
 			} else {
 				const mapped = mapLuaEditToYueRange(item.textEdit, lineMap, document);
 				if (mapped) {
-					completion.range = mapped;
-					completion.insertText = toVscodeInsertText(item.textEdit.newText, item.insertTextFormat);
+					const safeRange = clampCompletionRangeToCursor(document, mapped, position);
+					if (safeRange) {
+						completion.range = safeRange;
+						completion.insertText = toVscodeInsertText(item.textEdit.newText, item.insertTextFormat);
+					}
 				}
 			}
 		}
@@ -1001,7 +1028,8 @@ function toCompletionItems(items: LspCompletionItem[], lineMap: LuaLineMap, docu
 		if (!completion.range) {
 			const wordRange = document.getWordRangeAtPosition(position);
 			if (wordRange) {
-				completion.range = wordRange;
+				const safeWordRange = clampCompletionRangeToCursor(document, wordRange, position);
+				completion.range = safeWordRange ?? new vscode.Range(position, position);
 			}
 		}
 		const meta: CompletionMeta = {
@@ -1217,9 +1245,22 @@ export async function activate(context: vscode.ExtensionContext) {
 	context.subscriptions.push(vscode.languages.registerCompletionItemProvider(
 		{ language: "yuescript" },
 		{
-			async provideCompletionItems(document, position, _token, completionContext) {
+			async provideCompletionItems(document, position, token, completionContext) {
+				const documentVersion = document.version;
+				const documentUri = document.uri.toString();
+				const isRequestCurrent = () => (
+					!token.isCancellationRequested
+					&& document.uri.toString() === documentUri
+					&& document.version === documentVersion
+				);
+				if (!isRequestCurrent()) {
+					return undefined;
+				}
 				await ensureLuaClient(false);
 				if (!luaClient) {
+					return undefined;
+				}
+				if (!isRequestCurrent()) {
 					return undefined;
 				}
 				const client = luaClient;
@@ -1228,6 +1269,9 @@ export async function activate(context: vscode.ExtensionContext) {
 
 				try {
 					const requestCompletionFromSource = async (source: string): Promise<vscode.CompletionList | undefined> => {
+						if (!isRequestCurrent()) {
+							return undefined;
+						}
 						const completionReply = await textChangeCallback({
 							document,
 							yueProcess,
@@ -1236,6 +1280,9 @@ export async function activate(context: vscode.ExtensionContext) {
 							laxCheck: true,
 							sourceCode: source,
 						});
+						if (!isRequestCurrent()) {
+							return undefined;
+						}
 						if (!completionReply?.realtimeTranspiledLuaCode) {
 							return undefined;
 						}
@@ -1247,8 +1294,9 @@ export async function activate(context: vscode.ExtensionContext) {
 
 						const lineMap = parseLuaLineMap(completionLuaText);
 						const completionPos = toLspPositionFromOffset(completionLuaText, dummyMarker.offset);
+						completionSourceSequence += 1;
 						const completionState: CompletionSourceState = {
-							uri: vscode.Uri.file(`${getLuaPath(document.uri.fsPath)}.__yue_completion__.lua`),
+							uri: vscode.Uri.file(`${getLuaPath(document.uri.fsPath)}.__yue_completion_${completionSourceSequence}.lua`),
 							version: 1,
 							opened: true,
 						};
@@ -1258,7 +1306,15 @@ export async function activate(context: vscode.ExtensionContext) {
 							completionPos,
 							completionContext.triggerCharacter,
 						);
+						if (!isRequestCurrent()) {
+							client.didClose(completionState.uri.toString());
+							return undefined;
+						}
 						const resolvedItems = await resolveTopCompletionItems(client, completion.items, Math.min(30, completion.items.length));
+						if (!isRequestCurrent()) {
+							client.didClose(completionState.uri.toString());
+							return undefined;
+						}
 						await fillCompletionDocsWithHover(
 							client,
 							completionState,
@@ -1267,6 +1323,10 @@ export async function activate(context: vscode.ExtensionContext) {
 							resolvedItems,
 							8,
 						);
+						if (!isRequestCurrent()) {
+							client.didClose(completionState.uri.toString());
+							return undefined;
+						}
 						try {
 							return new vscode.CompletionList(
 								toCompletionItems(resolvedItems, lineMap, document, position, completionState.uri.toString()),
@@ -1301,6 +1361,9 @@ export async function activate(context: vscode.ExtensionContext) {
 					if (!state || !state.enabled) {
 						return undefined;
 					}
+					if (!isRequestCurrent()) {
+						return undefined;
+					}
 					const luaLine = resolveLuaLineFromYueLine(state.lineMap, position.line) ?? position.line;
 					const safeLuaLine = Math.max(0, Math.min(luaLine, Math.max(0, state.luaLines.length - 1)));
 					const luaLineText = state.luaLines[safeLuaLine] ?? "";
@@ -1310,7 +1373,13 @@ export async function activate(context: vscode.ExtensionContext) {
 						{ line: safeLuaLine, character: safeLuaCharacter },
 						completionContext.triggerCharacter,
 					);
+					if (!isRequestCurrent()) {
+						return undefined;
+					}
 					const resolvedItems = await resolveTopCompletionItems(luaClient, completion.items, Math.min(30, completion.items.length));
+					if (!isRequestCurrent()) {
+						return undefined;
+					}
 					return new vscode.CompletionList(
 						toCompletionItems(resolvedItems, state.lineMap, document, position, state.luaUri.toString()),
 						completion.isIncomplete,
