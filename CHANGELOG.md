@@ -1,4 +1,7 @@
 # Changelog
+### $0.2.15$
+    - Keep punctuation intact during rapid autocomplete and avoid duplicating the rest of an identifier.
+    - Stop underlining whitespace after capitalized variable names.
 ### $0.2.14$
     - Add the `rewrite` option in `yueconfig.yue` to align generated Lua line numbers with the YueScript source on save, like `yue -r`.
 ### $0.2.13$
