@@ -35,7 +35,7 @@
 			}
 		},
 		{
-			match: "(\\b[A-Z]\\w*)\\s*",
+			match: "(\\b[A-Z]\\w*)\\b",
 			name: "entity.name.type.class.yue",
 			captures: {
 				"1": {
