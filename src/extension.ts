@@ -251,23 +251,21 @@ function clampRange(document: vscode.TextDocument, range: vscode.Range): vscode.
 	return start.isAfter(end) ? new vscode.Range(end, start) : new vscode.Range(start, end);
 }
 
-function clampCompletionRangeToCursor(
+function clampCompletionRange(
 	document: vscode.TextDocument,
 	range: vscode.Range,
 	position: vscode.Position,
+	limit: vscode.Position,
 ): vscode.Range | undefined {
 	const clamped = clampRange(document, range);
 	if (clamped.start.line !== position.line || clamped.end.line !== position.line) {
 		return undefined;
 	}
 
-	const lineLength = document.lineAt(position.line).text.length;
-	const startCharacter = Math.max(0, Math.min(clamped.start.character, position.character, lineLength));
-	const endCharacter = Math.max(startCharacter, Math.min(clamped.end.character, position.character, lineLength));
-	return new vscode.Range(
-		new vscode.Position(position.line, startCharacter),
-		new vscode.Position(position.line, endCharacter),
-	);
+	if (!clamped.contains(position)) {
+		return undefined;
+	}
+	return clamped.with({ end: clamped.end.isAfter(limit) ? limit : clamped.end });
 }
 
 function mapLuaEditToYueRange(edit: LspTextEdit, lineMap: LuaLineMap, document: vscode.TextDocument): vscode.Range | undefined {
@@ -962,6 +960,9 @@ async function toYueLocationFromLuaTarget(
 }
 
 function toCompletionItems(items: LspCompletionItem[], lineMap: LuaLineMap, document: vscode.TextDocument, position: vscode.Position, luaUri: string): vscode.CompletionItem[] {
+	// Generated Lua offsets may extend past the Yue identifier into punctuation.
+	const wordRange = document.getWordRangeAtPosition(position, /[a-zA-Z_][a-zA-Z_0-9]*/);
+	const replaceEnd = wordRange?.end ?? position;
 	const result: vscode.CompletionItem[] = [];
 	for (const item of items) {
 		if (item.insertTextFormat === 2 || item.kind === 15) {
@@ -975,8 +976,8 @@ function toCompletionItems(items: LspCompletionItem[], lineMap: LuaLineMap, docu
 				const inserting = mapLuaEditToYueRange({ range: item.textEdit.insert, newText: item.textEdit.newText }, lineMap, document);
 				const replacing = mapLuaEditToYueRange({ range: item.textEdit.replace, newText: item.textEdit.newText }, lineMap, document);
 				if (inserting && replacing) {
-					const safeInserting = clampCompletionRangeToCursor(document, inserting, position);
-					const safeReplacing = clampCompletionRangeToCursor(document, replacing, position);
+					const safeInserting = clampCompletionRange(document, inserting, position, position);
+					const safeReplacing = clampCompletionRange(document, replacing, position, replaceEnd);
 					if (safeInserting && safeReplacing) {
 						completion.range = { inserting: safeInserting, replacing: safeReplacing };
 						completion.insertText = toVscodeInsertText(item.textEdit.newText, item.insertTextFormat);
@@ -985,7 +986,7 @@ function toCompletionItems(items: LspCompletionItem[], lineMap: LuaLineMap, docu
 			} else {
 				const mapped = mapLuaEditToYueRange(item.textEdit, lineMap, document);
 				if (mapped) {
-					const safeRange = clampCompletionRangeToCursor(document, mapped, position);
+					const safeRange = clampCompletionRange(document, mapped, position, replaceEnd);
 					if (safeRange) {
 						completion.range = safeRange;
 						completion.insertText = toVscodeInsertText(item.textEdit.newText, item.insertTextFormat);
@@ -1026,11 +1027,7 @@ function toCompletionItems(items: LspCompletionItem[], lineMap: LuaLineMap, docu
 			}
 		}
 		if (!completion.range) {
-			const wordRange = document.getWordRangeAtPosition(position);
-			if (wordRange) {
-				const safeWordRange = clampCompletionRangeToCursor(document, wordRange, position);
-				completion.range = safeWordRange ?? new vscode.Range(position, position);
-			}
+			completion.range = wordRange ?? new vscode.Range(position, position);
 		}
 		const meta: CompletionMeta = {
 			luaUri,
@@ -1301,33 +1298,30 @@ export async function activate(context: vscode.ExtensionContext) {
 							opened: true,
 						};
 						client.didOpen(completionState.uri.toString(), completionLuaText, completionState.version);
-						const completion = await client.completion(
-							completionState.uri.toString(),
-							completionPos,
-							completionContext.triggerCharacter,
-						);
-						if (!isRequestCurrent()) {
-							client.didClose(completionState.uri.toString());
-							return undefined;
-						}
-						const resolvedItems = await resolveTopCompletionItems(client, completion.items, Math.min(30, completion.items.length));
-						if (!isRequestCurrent()) {
-							client.didClose(completionState.uri.toString());
-							return undefined;
-						}
-						await fillCompletionDocsWithHover(
-							client,
-							completionState,
-							completionLuaText,
-							dummyMarker,
-							resolvedItems,
-							8,
-						);
-						if (!isRequestCurrent()) {
-							client.didClose(completionState.uri.toString());
-							return undefined;
-						}
 						try {
+							const completion = await client.completion(
+								completionState.uri.toString(),
+								completionPos,
+								completionContext.triggerCharacter,
+							);
+							if (!isRequestCurrent()) {
+								return undefined;
+							}
+							const resolvedItems = await resolveTopCompletionItems(client, completion.items, Math.min(30, completion.items.length));
+							if (!isRequestCurrent()) {
+								return undefined;
+							}
+							await fillCompletionDocsWithHover(
+								client,
+								completionState,
+								completionLuaText,
+								dummyMarker,
+								resolvedItems,
+								8,
+							);
+							if (!isRequestCurrent()) {
+								return undefined;
+							}
 							return new vscode.CompletionList(
 								toCompletionItems(resolvedItems, lineMap, document, position, completionState.uri.toString()),
 								completion.isIncomplete,
@@ -1343,6 +1337,9 @@ export async function activate(context: vscode.ExtensionContext) {
 					}
 
 					const globalFallback = await requestCompletionFromSource(buildGlobalFallbackCompletionSource(document, position));
+					if (!isRequestCurrent()) {
+						return undefined;
+					}
 					if (globalFallback && globalFallback.items.length > 0) {
 						return globalFallback;
 					}

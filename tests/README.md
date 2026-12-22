@@ -34,3 +34,7 @@ quoted-string coverage exercises single- and double-quoted strings; long-bracket
 strings and multiline lexical context are not fully handled. VS Code removes
 brackets from string tokens before matching Enter rules, so a raw-line regex test
 cannot establish correctness for those cases.
+
+With `yue` and `lua-language-server` on PATH, run
+`YUE_TEST_COMPLETION=1 npm run test:editor` after compiling to also check
+replacement inside identifiers and before punctuation during rapid edits.

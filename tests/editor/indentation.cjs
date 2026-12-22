@@ -3,6 +3,7 @@ const vscode = require('vscode');
 
 // Exercise actual Enter handling, including VS Code's bracket fallback and rule ordering.
 exports.run = async function () {
+	if (process.env.YUE_TEST_COMPLETION === "1") await require("./completion.cjs")();
 	await vscode.workspace.getConfiguration('editor').update('autoIndent', 'full', vscode.ConfigurationTarget.Global);
 	const cases = [
 		['if ready', '', '  '],
