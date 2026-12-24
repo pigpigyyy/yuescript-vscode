@@ -1566,18 +1566,20 @@ export async function activate(context: vscode.ExtensionContext) {
 						return undefined;
 					}
 					const mapped: vscode.Location[] = [];
+					const seenLocations = new Set<string>();
 					for (const target of targets) {
 						const uri = vscode.Uri.parse(toUriFromLocation(target));
 						const luaRange = toRangeFromLocation(target).range;
 						const yueLocation = await toYueLocationFromLuaTarget(uri, luaRange, luaStates);
-						if (yueLocation) {
-							mapped.push(yueLocation);
-							continue;
-						}
-						mapped.push(new vscode.Location(uri, new vscode.Range(
+						const location = yueLocation ?? new vscode.Location(uri, new vscode.Range(
 							new vscode.Position(luaRange.start.line, luaRange.start.character),
 							new vscode.Position(luaRange.end.line, luaRange.end.character),
-						)));
+						));
+						const key = `${location.uri.toString()}:${location.range.start.line}`;
+						if (!seenLocations.has(key)) {
+							seenLocations.add(key);
+							mapped.push(location);
+						}
 					}
 					return mapped;
 				} catch (error) {
