@@ -360,6 +360,31 @@ function trimmedLineRange(document: vscode.TextDocument, lineNumber: number): vs
 	return new vscode.Range(lineNumber, start, lineNumber, end);
 }
 
+function mapLuaTokenRangeToYue(
+	document: vscode.TextDocument,
+	luaLines: string[],
+	lineMap: LuaLineMap,
+	range: { start: { line: number; character: number }; end: { line: number; character: number } },
+): vscode.Range | undefined {
+	const mapped = mapLuaRangeToYue(range, lineMap);
+	if (!mapped || mapped.start.line < 0 || mapped.start.line >= document.lineCount) {
+		return undefined;
+	}
+
+	const luaLineText = luaLines[range.start.line];
+	const yueLineText = document.lineAt(mapped.start.line).text;
+	const token = luaLineText && readLuaTokenAt(luaLineText, range.start.character);
+	if (!token) {
+		return undefined;
+	}
+
+	const nearest = findNearestTokenIndex(yueLineText, token, range.start.character);
+	if (nearest === undefined) {
+		return undefined;
+	}
+	return new vscode.Range(mapped.start.line, nearest, mapped.start.line, nearest + token.length);
+}
+
 function mapLuaDiagnosticRangeToYue(
 	document: vscode.TextDocument | undefined,
 	state: LuaDocState,
@@ -379,23 +404,12 @@ function mapLuaDiagnosticRangeToYue(
 	}
 
 	const luaLineText = state.luaLines[range.start.line];
-	const yueLineText = document.lineAt(yueLine).text;
 	if (!luaLineText) {
 		return trimmedLineRange(document, yueLine);
 	}
 
-	const token = readLuaTokenAt(luaLineText, range.start.character);
-	if (!token) {
-		return trimmedLineRange(document, yueLine);
-	}
-
-	const nearest = findNearestTokenIndex(yueLineText, token, range.start.character);
-	if (nearest === undefined) {
-		return trimmedLineRange(document, yueLine);
-	}
-
-	const endCol = Math.min(yueLineText.length, nearest + Math.max(token.length, 1));
-	return new vscode.Range(yueLine, nearest, yueLine, endCol);
+	return mapLuaTokenRangeToYue(document, state.luaLines, state.lineMap, range)
+		?? trimmedLineRange(document, yueLine);
 }
 
 function toVscodeInsertText(text: string, insertTextFormat: number | undefined): string | vscode.SnippetString {
@@ -939,6 +953,7 @@ async function toYueLocationFromLuaTarget(
 	const yueUri = vscode.Uri.file(yuePath);
 	const liveState = currentStates.get(yuePath);
 	let lineMap: LuaLineMap | undefined = liveState?.lineMap;
+	let luaLines = liveState?.luaLines;
 	if (!lineMap) {
 		try {
 			const text = await fs.readFile(luaUri.fsPath, "utf8");
@@ -947,6 +962,7 @@ async function toYueLocationFromLuaTarget(
 				return new vscode.Location(yueUri, new vscode.Position(luaRange.start.line, 0));
 			}
 			lineMap = parseLuaLineMap(text);
+			luaLines = text.split("\n");
 		} catch {
 			return undefined;
 		}
@@ -956,7 +972,16 @@ async function toYueLocationFromLuaTarget(
 	if (!mapped) {
 		return undefined;
 	}
-	return new vscode.Location(yueUri, mapped);
+	if (!luaLines) {
+		return new vscode.Location(yueUri, mapped);
+	}
+
+	const document = vscode.workspace.textDocuments.find((openDocument) => openDocument.uri.toString() === yueUri.toString())
+		?? await vscode.workspace.openTextDocument(yueUri);
+	return new vscode.Location(
+		yueUri,
+		mapLuaTokenRangeToYue(document, luaLines, lineMap, luaRange) ?? mapped,
+	);
 }
 
 function toCompletionItems(items: LspCompletionItem[], lineMap: LuaLineMap, document: vscode.TextDocument, position: vscode.Position, luaUri: string): vscode.CompletionItem[] {
