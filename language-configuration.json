@@ -39,7 +39,7 @@
 	"onEnterRules": [
 		// Block-opening do and function arrows, including trailing line comments.
 		{
-			"beforeText": "^(?:\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|[^\"'\\-]|-(?!-))*?(?:\\bdo|->|=>)[ \\t]*(?:--.*)?$",
+			"beforeText": "^(?:\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|[^\"'\\-]|-(?!-))*?(?:\\bdo|->|=>)[ \\t]*\\|?(?:--.*)?$",
 			"action": {
 				"indent": "indent"
 			}
